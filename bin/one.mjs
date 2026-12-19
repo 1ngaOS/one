@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 
@@ -52,7 +53,7 @@ const TEAM_ROLES = [
 
 function parseArgs(argv) {
   const args = argv.slice(2);
-  const opts = { help: false, yes: false, dir: null, name: null, size: null, cloud: null, apps: null, team: null, repo: null };
+  const opts = { help: false, yes: false, dir: null, name: null, size: null, cloud: null, apps: null, team: null, repo: null, createRepo: false, visibility: 'private' };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') opts.help = true;
@@ -64,6 +65,8 @@ function parseArgs(argv) {
     else if (arg === '--apps' && args[i + 1]) opts.apps = args[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     else if (arg === '--team' && args[i + 1]) opts.team = args[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     else if (arg === '--repo' && args[i + 1]) opts.repo = args[++i];
+    else if (arg === '--create-repo') opts.createRepo = true;
+    else if (arg === '--visibility' && args[i + 1]) opts.visibility = args[++i].toLowerCase();
   }
   return opts;
 }
@@ -83,6 +86,8 @@ Options:
   --apps <list>             Comma-separated apps: web,admin,mobile (backend added automatically for large)
   --team <list>             Comma-separated role IDs: ba,architect,ui-designer,senior-dev,qa,security,devops (or "all")
   --repo <owner/name>       Optional GitHub repository slug for setup script
+  --create-repo             Create the GitHub repository via gh CLI after git init
+  --visibility <priv|pub>   GitHub repo visibility: private (default) or public
   -y, --yes                 Accept defaults for unspecified options (non-interactive)
   -h, --help                Show this help message
 `);
@@ -129,7 +134,9 @@ async function askConfig(opts) {
       apps,
       teamRoles: TEAM_ROLES.filter((r) => teamIds.includes(r.id)),
       githubRepo: opts.repo || `1ngaOS/${name}`,
-      includeSetupScript: true
+      includeSetupScript: true,
+      createGithubRepo: opts.createRepo,
+      repoVisibility: opts.visibility === 'public' ? 'public' : 'private'
     };
   }
 
@@ -185,7 +192,18 @@ async function askConfig(opts) {
     const setupAnswer = ((await rl.question('Generate .github/setup-repo.sh (branch protection, auto-delete merged branches, per-app milestones)? [Y/n]: ')) || 'y').trim().toLowerCase();
     const includeSetupScript = setupAnswer !== 'n' && setupAnswer !== 'no';
 
-    return { projectName, targetDir, size, cloud, apps, teamRoles, githubRepo, includeSetupScript };
+    let createGithubRepo = opts.createRepo;
+    let repoVisibility = opts.visibility === 'public' ? 'public' : 'private';
+    if (!createGithubRepo) {
+      const createAnswer = ((await rl.question(`Create "${githubRepo}" on GitHub now (requires gh CLI)? [y/N]: `)) || 'n').trim().toLowerCase();
+      createGithubRepo = createAnswer === 'y' || createAnswer === 'yes';
+    }
+    if (createGithubRepo) {
+      const visAnswer = ((await rl.question('GitHub repository visibility? [private/public] (default: private): ')) || 'private').trim().toLowerCase();
+      repoVisibility = visAnswer === 'public' ? 'public' : 'private';
+    }
+
+    return { projectName, targetDir, size, cloud, apps, teamRoles, githubRepo, includeSetupScript, createGithubRepo, repoVisibility };
   } finally {
     rl.close();
   }
@@ -640,6 +658,75 @@ function scaffoldProject(cfg) {
   );
 }
 
+function runCmd(cmd, args, cwd, inherit = false) {
+  return spawnSync(cmd, args, {
+    cwd,
+    stdio: inherit ? 'inherit' : 'pipe',
+    encoding: 'utf8'
+  });
+}
+
+function initializeGitAndGithub(cfg) {
+  const { targetDir, githubRepo, createGithubRepo, repoVisibility } = cfg;
+
+  const gitCheck = runCmd('git', ['--version'], targetDir);
+  if (gitCheck.status !== 0) {
+    console.warn('\nWarning: git was not found on PATH. Skipping git initialization.');
+    return false;
+  }
+
+  let initRes = runCmd('git', ['init', '-b', 'main'], targetDir);
+  if (initRes.status !== 0) {
+    initRes = runCmd('git', ['init'], targetDir);
+  }
+  if (initRes.status !== 0) {
+    console.warn('\nWarning: git init failed:', initRes.stderr?.trim() || 'unknown error');
+    return false;
+  }
+
+  runCmd('git', ['add', '.'], targetDir);
+  const commitRes = runCmd('git', ['commit', '-m', 'chore: initial scaffold from one'], targetDir);
+  if (commitRes.status === 0) {
+    console.log('  Git:    initialized on main with initial commit');
+  } else {
+    console.log('  Git:    initialized on main (commit skipped - check git user.name/user.email)');
+  }
+
+  if (!createGithubRepo) {
+    return false;
+  }
+
+  const ghCheck = runCmd('gh', ['--version'], targetDir);
+  if (ghCheck.status !== 0) {
+    console.warn('\nWarning: GitHub CLI (gh) not found. Install it and run:');
+    console.warn(`  gh repo create ${githubRepo} --${repoVisibility} --source=. --remote=origin --push`);
+    return false;
+  }
+
+  const authCheck = runCmd('gh', ['auth', 'status'], targetDir);
+  if (authCheck.status !== 0) {
+    console.warn('\nWarning: gh CLI is not authenticated. Run "gh auth login", then:');
+    console.warn(`  gh repo create ${githubRepo} --${repoVisibility} --source=. --remote=origin --push`);
+    return false;
+  }
+
+  console.log(`\nCreating GitHub repository ${githubRepo} (${repoVisibility})...`);
+  const createRes = runCmd(
+    'gh',
+    ['repo', 'create', githubRepo, `--${repoVisibility}`, '--source=.', '--remote=origin', '--push'],
+    targetDir,
+    true
+  );
+  if (createRes.status !== 0) {
+    console.warn('\nWarning: Failed to create the GitHub repository. You can retry with:');
+    console.warn(`  cd "${targetDir}" && gh repo create ${githubRepo} --${repoVisibility} --source=. --remote=origin --push`);
+    return false;
+  }
+
+  console.log(`  GitHub: created and pushed ${githubRepo} (${repoVisibility})`);
+  return true;
+}
+
 async function main() {
   const opts = parseArgs(process.argv);
   if (opts.help) {
@@ -654,8 +741,9 @@ async function main() {
   console.log(`  Size:   ${cfg.size}${cfg.size === 'large' ? ` (${cfg.cloud.toUpperCase()})` : ' (Cloudflare Workers + Firebase)'}`);
   console.log(`  Apps:   ${cfg.apps.join(', ')}`);
   console.log(`  Team:   ${cfg.teamRoles.map((r) => r.id).join(', ')}`);
+  const repoCreated = initializeGitAndGithub(cfg);
   if (cfg.includeSetupScript) {
-    console.log('\nNext step (after pushing to GitHub):');
+    console.log(repoCreated ? '\nNext step (configure branch protection & milestones):' : '\nNext step (after pushing to GitHub):');
     console.log(`  cd "${cfg.targetDir}" && ./.github/setup-repo.sh`);
   }
 }
