@@ -8,20 +8,6 @@ Interactive monorepo template and CLI initializer for the **software-agency** wo
 npx github:1ngaOS/one
 ```
 
-### Run locally
-
-```bash
-npx /Users/solotions/work/skills/init-agency
-```
-
-Or link globally on your machine:
-
-```bash
-cd /Users/solotions/work/skills/init-agency
-npm link
-one
-```
-
 ### Non-interactive example
 
 ```bash
