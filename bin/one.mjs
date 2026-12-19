@@ -1,0 +1,666 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline/promises';
+import { stdin as input, stdout as output } from 'node:process';
+
+const TEAM_ROLES = [
+  {
+    id: 'ba',
+    name: 'Business Analyst',
+    file: 'ba.md',
+    summary: 'Discovery, user stories (Given/When/Then), project sizing, NFRs, and isolated per-app milestone backlogs.'
+  },
+  {
+    id: 'architect',
+    name: 'Solutions Architect',
+    file: 'architect.md',
+    summary: 'System architecture, pnpm workspace boundaries, Supabase schema/RLS, API contracts, cloud choice (for large), and ADRs.'
+  },
+  {
+    id: 'ui-designer',
+    name: 'UI Designer',
+    file: 'ui-designer.md',
+    summary: 'User flows, shared design tokens, screen specs per app, component states, responsive rules, and WCAG AA accessibility.'
+  },
+  {
+    id: 'senior-dev',
+    name: 'Senior Developer',
+    file: 'senior-dev.md',
+    summary: 'Modular implementation across apps/*, validation, error handling, structured logging, migrations, and local dev setup.'
+  },
+  {
+    id: 'qa',
+    name: 'QA Engineer',
+    file: 'qa.md',
+    summary: 'Risk-based test matrix, unit/integration/E2E tests, PR CI gate verification, and milestone exit validation.'
+  },
+  {
+    id: 'security',
+    name: 'Cybersecurity Analyst',
+    file: 'security.md',
+    summary: 'Threat modeling (STRIDE), Supabase RLS audits, Rust backend review (large), OWASP Top 10, and secrets governance.'
+  },
+  {
+    id: 'devops',
+    name: 'DevOps Manager',
+    file: 'devops.md',
+    summary: 'Path-filtered CI/CD workflows, protected branches, auto-delete merged branches, deployment targets, and milestone releases.'
+  }
+];
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  const opts = { help: false, yes: false, dir: null, name: null, size: null, cloud: null, apps: null, team: null, repo: null };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (arg === '--yes' || arg === '-y') opts.yes = true;
+    else if (arg === '--dir' && args[i + 1]) opts.dir = args[++i];
+    else if (arg === '--name' && args[i + 1]) opts.name = args[++i];
+    else if (arg === '--size' && args[i + 1]) opts.size = args[++i].toLowerCase();
+    else if (arg === '--cloud' && args[i + 1]) opts.cloud = args[++i].toLowerCase();
+    else if (arg === '--apps' && args[i + 1]) opts.apps = args[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    else if (arg === '--team' && args[i + 1]) opts.team = args[++i].split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    else if (arg === '--repo' && args[i + 1]) opts.repo = args[++i];
+  }
+  return opts;
+}
+
+function printHelp() {
+  console.log(`one - Software Agency Monorepo Scaffolder
+
+Usage:
+  npx github:1ngaOS/one [options]
+  npx one [options]
+
+Options:
+  --name <project-name>     Project/directory name
+  --dir <target-dir>        Explicit output directory path
+  --size <small|large>      Project size (large adds Rust apps/backend + cloud deploy)
+  --cloud <aws|azure|gcp>   Cloud provider for large projects
+  --apps <list>             Comma-separated apps: web,admin,mobile (backend added automatically for large)
+  --team <list>             Comma-separated role IDs: ba,architect,ui-designer,senior-dev,qa,security,devops (or "all")
+  --repo <owner/name>       Optional GitHub repository slug for setup script
+  -y, --yes                 Accept defaults for unspecified options (non-interactive)
+  -h, --help                Show this help message
+`);
+}
+
+function slugify(value) {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'agency-project';
+}
+
+function resolveTargetDir(inputPath) {
+  if (inputPath === "~") return os.homedir();
+  if (inputPath.startsWith("~/")) return path.resolve(os.homedir(), inputPath.slice(2));
+  return path.resolve(inputPath);
+}
+
+function writeFile(root, relPath, content, executable = false) {
+  const fullPath = path.join(root, relPath);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, content, 'utf8');
+  if (executable) {
+    fs.chmodSync(fullPath, 0o755);
+  }
+}
+
+async function askConfig(opts) {
+  if (opts.yes) {
+    const name = slugify(opts.name || 'my-agency-app');
+    const size = opts.size === 'large' ? 'large' : 'small';
+    const cloud = size === 'large' ? (['aws', 'azure', 'gcp'].includes(opts.cloud) ? opts.cloud : 'aws') : 'cloudflare';
+    const baseApps = opts.apps?.length ? opts.apps.filter((a) => ['web', 'admin', 'mobile'].includes(a)) : ['web', 'admin', 'mobile'];
+    const apps = size === 'large' ? [...new Set([...baseApps, 'backend'])] : [...new Set(baseApps)];
+    const teamIds = !opts.team || opts.team.includes('all')
+      ? TEAM_ROLES.map((r) => r.id)
+      : TEAM_ROLES.filter((r) => opts.team.includes(r.id)).map((r) => r.id);
+    return {
+      projectName: name,
+      targetDir: path.resolve(opts.dir || path.join(process.cwd(), name)),
+      size,
+      cloud,
+      apps,
+      teamRoles: TEAM_ROLES.filter((r) => teamIds.includes(r.id)),
+      githubRepo: opts.repo || `1ngaOS/${name}`,
+      includeSetupScript: true
+    };
+  }
+
+  const rl = readline.createInterface({ input, output });
+  try {
+    console.log('\nSoftware Agency Project Initializer\n');
+
+    const rawName = opts.name || (await rl.question('Project name (default: my-agency-app): ')) || 'my-agency-app';
+    const projectName = slugify(rawName);
+
+    const defaultDir = path.join(process.cwd(), projectName);
+    const rawDir = opts.dir || (await rl.question(`Where should the project be created? (default: ${defaultDir}): `)) || defaultDir;
+    const targetDir = resolveTargetDir(rawDir.trim());
+
+    let size = opts.size;
+    while (!['small', 'large'].includes(size)) {
+      const answer = ((await rl.question('Project size - small (Supabase + Cloudflare Workers) or large (+ Rust backend + AWS/Azure/GCP)? [small/large] (default: small): ')) || 'small').trim().toLowerCase();
+      size = answer === 'l' ? 'large' : answer === 's' ? 'small' : answer;
+    }
+
+    let cloud = 'cloudflare';
+    if (size === 'large') {
+      cloud = opts.cloud;
+      while (!['aws', 'azure', 'gcp'].includes(cloud)) {
+        cloud = ((await rl.question('Cloud provider for web, admin, and Rust backend? [aws/azure/gcp] (default: aws): ')) || 'aws').trim().toLowerCase();
+      }
+    }
+
+    let selectedApps = opts.apps;
+    if (!selectedApps || selectedApps.length === 0) {
+      const rawApps = (await rl.question('Apps to scaffold (comma-separated: web,admin,mobile) [default: web,admin,mobile]: ')) || 'web,admin,mobile';
+      selectedApps = rawApps.split(',').map((s) => s.trim().toLowerCase()).filter((a) => ['web', 'admin', 'mobile'].includes(a));
+      if (selectedApps.length === 0) selectedApps = ['web', 'admin', 'mobile'];
+    }
+    const apps = size === 'large' ? [...new Set([...selectedApps, 'backend'])] : [...new Set(selectedApps)];
+
+    let teamRoles = TEAM_ROLES;
+    if (!opts.team) {
+      console.log('\nAvailable agency roles:');
+      TEAM_ROLES.forEach((r, idx) => console.log(`  ${idx + 1}. ${r.id} - ${r.name}`));
+      const rawTeam = ((await rl.question('Select roles (comma-separated IDs or "all") [default: all]: ')) || 'all').trim().toLowerCase();
+      if (rawTeam !== 'all') {
+        const wanted = rawTeam.split(',').map((s) => s.trim());
+        const matched = TEAM_ROLES.filter((r) => wanted.includes(r.id));
+        if (matched.length > 0) teamRoles = matched;
+      }
+    } else if (!opts.team.includes('all')) {
+      const matched = TEAM_ROLES.filter((r) => opts.team.includes(r.id));
+      if (matched.length > 0) teamRoles = matched;
+    }
+
+    const githubRepo = opts.repo || ((await rl.question(`GitHub repo slug (default: 1ngaOS/${projectName}): `)) || `1ngaOS/${projectName}`).trim();
+    const setupAnswer = ((await rl.question('Generate .github/setup-repo.sh (branch protection, auto-delete merged branches, per-app milestones)? [Y/n]: ')) || 'y').trim().toLowerCase();
+    const includeSetupScript = setupAnswer !== 'n' && setupAnswer !== 'no';
+
+    return { projectName, targetDir, size, cloud, apps, teamRoles, githubRepo, includeSetupScript };
+  } finally {
+    rl.close();
+  }
+}
+
+function buildAppWorkflow(app, size, cloud) {
+  const pathFilter =
+    app === 'backend'
+      ? "      - 'apps/backend/**'\n      - '.github/workflows/backend.yml'"
+      : `      - 'apps/${app}/**'\n      - 'packages/**'\n      - 'pnpm-lock.yaml'\n      - '.github/workflows/${app}.yml'`;
+
+  const ciSteps =
+    app === 'backend'
+      ? `      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --manifest-path apps/backend/Cargo.toml -- --check
+      - name: Run Clippy
+        run: cargo clippy --manifest-path apps/backend/Cargo.toml -- -D warnings
+      - name: Run tests
+        run: cargo test --manifest-path apps/backend/Cargo.toml`
+      : `      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Lint
+        run: pnpm --filter @agency/${app} lint
+      - name: Format check
+        run: pnpm --filter @agency/${app} format:check
+      - name: Type check
+        run: pnpm --filter @agency/${app} typecheck
+      - name: Test
+        run: pnpm --filter @agency/${app} test
+      - name: Build
+        run: pnpm --filter @agency/${app} build`;
+
+  const deployStep = (envName) => {
+    if (app === 'mobile') {
+      const group = envName === 'production' ? 'production-testers' : 'staging-testers';
+      return `      - name: Deploy mobile to Firebase App Distribution (${envName})
+        env:
+          FIREBASE_APP_ID: \${{ secrets.FIREBASE_MOBILE_APP_ID_${envName.toUpperCase()} }}
+          FIREBASE_TOKEN: \${{ secrets.FIREBASE_TOKEN }}
+        run: |
+          echo "Deploying apps/mobile (${envName}) to Firebase App Distribution group: ${group}"
+          # Replace with built APK/IPA path and firebase-tools command:
+          # npx firebase-tools appdistribution:distribute ./apps/mobile/dist/app.apk --app "$FIREBASE_APP_ID" --groups "${group}"`;
+    }
+    if (size === 'small') {
+      return `      - name: Deploy ${app} to Cloudflare Workers (${envName})
+        env:
+          CLOUDFLARE_API_TOKEN: \${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: \${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          pnpm --filter @agency/${app} exec wrangler deploy --env ${envName}`;
+    }
+    return `      - name: Deploy ${app} to ${cloud.toUpperCase()} (${envName})
+        run: |
+          echo "Deploying apps/${app} to ${cloud.toUpperCase()} environment: ${envName}"
+          # Configure ${cloud.toUpperCase()} OIDC login and container/service deploy commands here.`;
+  };
+
+  return `name: ${app} CI/CD
+
+on:
+  pull_request:
+    branches: [main, production]
+    paths:
+${pathFilter}
+  push:
+    branches: [main, production]
+    paths:
+${pathFilter}
+
+concurrency:
+  group: ${app}-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: CI checks (${app})
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+${ciSteps}
+
+  deploy-preview:
+    name: Deploy ${app} to preview/staging
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+${deployStep('staging')}
+
+  deploy-production:
+    name: Deploy ${app} to production
+    if: github.event_name == 'push' && github.ref == 'refs/heads/production'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+${deployStep('production')}
+`;
+}
+
+function buildMilestoneReleaseWorkflow() {
+  return `name: Milestone Completion Release
+
+on:
+  issues:
+    types: [closed]
+  milestone:
+    types: [closed]
+
+permissions:
+  contents: write
+  issues: read
+  pull-requests: read
+
+jobs:
+  release-on-complete:
+    name: Create app release when milestone hits 100%
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check milestone completion and publish release
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const milestone = context.payload.issue?.milestone || context.payload.milestone;
+            if (!milestone) {
+              core.info('No milestone associated with this event.');
+              return;
+            }
+
+            // Re-fetch milestone to get live open/closed counts
+            const { data: live } = await github.rest.issues.getMilestone({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              milestone_number: milestone.number
+            });
+
+            if (live.open_issues > 0 || live.closed_issues === 0) {
+              core.info(\`Milestone "\${live.title}" is not 100% complete (\${live.closed_issues} closed, \${live.open_issues} open).\`);
+              return;
+            }
+
+            // Expected milestone title format: "<app>: v<version> - <summary>"
+            const match = live.title.match(/^(web|admin|mobile|backend)\\s*:\\s*v?(\\d+\\.\\d+\\.\\d+(?:[-+][\\w.-]+)?)/i);
+            if (!match) {
+              core.warning(\`Milestone "\${live.title}" does not match "<app>: v<x.y.z> - <title>". Skipping release.\`);
+              return;
+            }
+
+            const app = match[1].toLowerCase();
+            const version = match[2];
+            const tag = \`\${app}-v\${version}\`;
+
+            // Prevent duplicate releases
+            try {
+              await github.rest.git.getRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: \`tags/\${tag}\`
+              });
+              core.info(\`Tag \${tag} already exists. Skipping duplicate release.\`);
+              return;
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              milestone: live.number,
+              state: 'closed',
+              per_page: 100
+            });
+
+            const pureIssues = issues.filter((item) => !item.pull_request);
+            const buckets = {
+              Features: [],
+              Fixes: [],
+              Security: [],
+              Other: []
+            };
+            const contributors = new Set();
+
+            for (const item of issues) {
+              if (item.user?.login) contributors.add(item.user.login);
+              if (item.closed_by?.login) contributors.add(item.closed_by.login);
+              for (const assignee of item.assignees || []) {
+                if (assignee.login) contributors.add(assignee.login);
+              }
+            }
+
+            for (const issue of pureIssues) {
+              const labels = (issue.labels || []).map((l) => (typeof l === 'string' ? l : l.name).toLowerCase());
+              const line = \`- \${issue.title} (#\${issue.number})\`;
+              if (labels.some((l) => l.includes('security'))) buckets.Security.push(line);
+              else if (labels.some((l) => l.includes('bug') || l.includes('fix'))) buckets.Fixes.push(line);
+              else if (labels.some((l) => l.includes('feat') || l.includes('enhancement'))) buckets.Features.push(line);
+              else buckets.Other.push(line);
+            }
+
+            const dateStr = new Date().toISOString().slice(0, 10);
+            const sections = [
+              \`# \${app.toUpperCase()} v\${version}\`,
+              '',
+              \`**Milestone:** \${live.title}  \`,
+              \`**Completed:** \${dateStr}  \`,
+              \`**Issues Closed:** \${pureIssues.length}\`,
+              ''
+            ];
+
+            for (const [heading, items] of Object.entries(buckets)) {
+              if (items.length > 0) {
+                sections.push(\`## \${heading}\`, '', ...items, '');
+              }
+            }
+
+            const contributorList = [...contributors].sort().map((u) => \`@\${u}\`).join(', ') || 'Team';
+            sections.push('## Contributors', '', \`Thanks to \${contributorList} for shipping this milestone!\`);
+
+            await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: tag,
+              target_commitish: 'main',
+              name: \`\${app} v\${version} - \${live.title}\`,
+              body: sections.join('\\n'),
+              generate_release_notes: false
+            });
+
+            core.info(\`Published release \${tag}.\`);
+`;
+}
+
+function scaffoldProject(cfg) {
+  const { projectName, targetDir, size, cloud, apps, teamRoles, githubRepo, includeSetupScript } = cfg;
+
+  if (fs.existsSync(targetDir) && fs.readdirSync(targetDir).length > 0) {
+    throw new Error(`Target directory is not empty: ${targetDir}`);
+  }
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  // Root config
+  writeFile(targetDir, 'pnpm-workspace.yaml', `packages:\n  - 'apps/*'\n  - 'packages/*'\n`);
+  writeFile(
+    targetDir,
+    'package.json',
+    JSON.stringify(
+      {
+        name: projectName,
+        private: true,
+        packageManager: 'pnpm@9.15.0',
+        scripts: {
+          lint: 'pnpm -r lint',
+          'format:check': 'pnpm -r format:check',
+          typecheck: 'pnpm -r typecheck',
+          test: 'pnpm -r test',
+          build: 'pnpm -r build'
+        }
+      },
+      null,
+      2
+    ) + '\n'
+  );
+
+  writeFile(
+    targetDir,
+    'agency.config.json',
+    JSON.stringify(
+      {
+        projectName,
+        size,
+        deploymentTarget: size === 'small' ? { web: 'cloudflare-workers', admin: 'cloudflare-workers', mobile: 'firebase-app-distribution' } : { web: cloud, admin: cloud, backend: cloud, mobile: 'firebase-app-distribution' },
+        apps,
+        team: teamRoles.map((r) => r.id),
+        branches: { protected: ['main', 'production'], deleteBranchOnMerge: true },
+        milestones: { perAppIsolated: true, tagFormat: '<app>-v<semver>' }
+      },
+      null,
+      2
+    ) + '\n'
+  );
+
+  writeFile(
+    targetDir,
+    '.gitignore',
+    `node_modules/\ndist/\nbuild/\ntarget/\n.env\n.env.local\n.wrangler/\n.DS_Store\n`
+  );
+
+  writeFile(
+    targetDir,
+    '.env.example',
+    `# Supabase\nSUPABASE_URL=https://your-project.supabase.co\nSUPABASE_ANON_KEY=replace-me\nSUPABASE_SERVICE_ROLE_KEY=replace-me-server-only\n\n# Cloudflare (Small projects)\nCLOUDFLARE_ACCOUNT_ID=replace-me\nCLOUDFLARE_API_TOKEN=replace-me\n\n# Firebase App Distribution (Mobile)\nFIREBASE_MOBILE_APP_ID_STAGING=replace-me\nFIREBASE_MOBILE_APP_ID_PRODUCTION=replace-me\nFIREBASE_TOKEN=replace-me\n${size === 'large' ? `\n# Cloud (${cloud.toUpperCase()}) & Rust Backend\nBACKEND_PORT=8080\nDATABASE_URL=postgres://user:pass@localhost:5432/app\n` : ''}`
+  );
+
+  // Shared package & Supabase placeholder
+  writeFile(
+    targetDir,
+    'packages/shared/package.json',
+    JSON.stringify(
+      {
+        name: '@agency/shared',
+        version: '0.1.0',
+        private: true,
+        type: 'module',
+        main: './src/index.js',
+        scripts: {
+          lint: 'echo "lint ok"',
+          'format:check': 'echo "format ok"',
+          typecheck: 'echo "typecheck ok"',
+          test: 'echo "test ok"',
+          build: 'echo "build ok"'
+        }
+      },
+      null,
+      2
+    ) + '\n'
+  );
+  writeFile(targetDir, 'packages/shared/src/index.js', `export const APP_SCOPES = ${JSON.stringify(apps)};\n`);
+  writeFile(targetDir, 'supabase/README.md', `# Supabase\n\nKeep database migrations, seed files, and Row Level Security (RLS) policies in this folder.\n`);
+
+  // Scaffold apps
+  for (const app of apps) {
+    if (app === 'backend') {
+      writeFile(
+        targetDir,
+        'apps/backend/Cargo.toml',
+        `[package]\nname = "${projectName}-backend"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n`
+      );
+      writeFile(
+        targetDir,
+        'apps/backend/src/main.rs',
+        `fn main() {\n    println!("${projectName} Rust backend initialized");\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn health_smoke_test() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n`
+      );
+      writeFile(
+        targetDir,
+        'apps/backend/README.md',
+        `# apps/backend (Rust)\n\nDedicated Rust backend deployed to **${cloud.toUpperCase()}**.\n`
+      );
+    } else {
+      const framework = app === 'web' ? 'Svelte' : app === 'admin' ? 'React Router 7' : 'React Native';
+      writeFile(
+        targetDir,
+        `apps/${app}/package.json`,
+        JSON.stringify(
+          {
+            name: `@agency/${app}`,
+            version: '0.1.0',
+            private: true,
+            type: 'module',
+            scripts: {
+              dev: `echo "Start ${framework} dev server for apps/${app}"`,
+              lint: `echo "Lint apps/${app} (${framework})"`,
+              'format:check': `echo "Format check apps/${app}"`,
+              typecheck: `echo "Typecheck apps/${app}"`,
+              test: `echo "Test apps/${app}"`,
+              build: `echo "Build apps/${app}"`
+            }
+          },
+          null,
+          2
+        ) + '\n'
+      );
+      if (size === 'small' && (app === 'web' || app === 'admin')) {
+        writeFile(
+          targetDir,
+          `apps/${app}/wrangler.toml`,
+          `name = "${projectName}-${app}"\ncompatibility_date = "2025-01-01"\n\n[env.staging]\nname = "${projectName}-${app}-staging"\n\n[env.production]\nname = "${projectName}-${app}-prod"\n`
+        );
+      }
+      writeFile(
+        targetDir,
+        `apps/${app}/README.md`,
+        `# apps/${app} (${framework})\n\nPart of the \`${projectName}\` pnpm workspace.\n\n- Milestone prefix: \`${app}: vX.Y.Z - <title>\`\n- Release tag format: \`${app}-vX.Y.Z\`\n`
+      );
+    }
+
+    // Per-app GitHub Actions workflow
+    writeFile(targetDir, `.github/workflows/${app}.yml`, buildAppWorkflow(app, size, cloud));
+  }
+
+  // Milestone completion release workflow
+  writeFile(targetDir, '.github/workflows/milestone-release.yml', buildMilestoneReleaseWorkflow());
+
+  // Issue & PR templates
+  writeFile(
+    targetDir,
+    '.github/ISSUE_TEMPLATE/app-feature.md',
+    `---\nname: App Feature or Fix\nabout: Scoped issue assigned to a single app milestone\nlabels: feat\n---\n\n## App Scope\nChoose ONE app only (do not mix apps in the same milestone):\n- [ ] web\n- [ ] admin\n- [ ] mobile\n${size === 'large' ? '- [ ] backend\n' : ''}\n## Milestone\nAssign to \`<app>: vX.Y.Z - <summary>\`.\n\n## Acceptance Criteria (Given/When/Then)\n- Given ...\n- When ...\n- Then ...\n`
+  );
+  writeFile(
+    targetDir,
+    '.github/PULL_REQUEST_TEMPLATE.md',
+    `## Summary\nDescribe what changed and which app(s) are affected.\n\n## Linked Issue & Milestone\n- Closes #<issue>\n- App Milestone: \`<app>: vX.Y.Z - <summary>\`\n\n## Agency Checklist\n- [ ] PR CI checks pass (lint, format, typecheck, test, build)\n- [ ] Scoped to the intended app milestone\n- [ ] No secrets or credentials committed\n- [ ] Supabase RLS / auth rules updated if schema changed\n`
+  );
+
+  // Team docs (only selected roles)
+  for (const role of teamRoles) {
+    writeFile(
+      targetDir,
+      `docs/team/${role.file}`,
+      `# ${role.name}\n\n${role.summary}\n\n## Project Context\n- **Project**: \`${projectName}\`\n- **Size**: \`${size}\`${size === 'large' ? ` (${cloud.toUpperCase()})` : ' (Cloudflare Workers)'}\n- **Apps**: ${apps.map((a) => `\`apps/${a}\``).join(', ')}\n`
+    );
+  }
+
+  // Tracking & CI/CD docs
+  writeFile(
+    targetDir,
+    'docs/milestones.md',
+    `# Per-App Milestone Tracking & Releases\n\nEvery app has its own isolated milestones so progress and releases never mix:\n\n${apps.map((a) => `- \`${a}: v0.1.0 - Foundation\` -> releases tag \`${a}-v0.1.0\``).join('\n')}\n\nWhen the last open issue in a milestone is closed (100% complete), \`.github/workflows/milestone-release.yml\` publishes a GitHub Release with grouped issues and contributor credits.\n`
+  );
+  writeFile(
+    targetDir,
+    'docs/branching-and-cicd.md',
+    `# Branching & CI/CD\n\n- **Protected branches**: \`main\` and \`production\`\n- **Auto-delete merged branches**: \`delete_branch_on_merge: true\`\n- **PR opened/updated**: CI checks only (lint, format, typecheck, test, build) for changed apps\n- **Merge to \`main\`**: Deploy changed apps to preview/staging\n- **Merge from \`main\` to \`production\`**: Deploy changed apps to production\n`
+  );
+
+  // Optional GitHub repo bootstrap script
+  if (includeSetupScript) {
+    const milestoneLines = apps
+      .map((a) => `gh api -X POST "repos/$REPO/milestones" -f title="${a}: v0.1.0 - Foundation" -f description="Initial milestone for apps/${a}" || true`)
+      .join('\n');
+    writeFile(
+      targetDir,
+      '.github/setup-repo.sh',
+      `#!/usr/bin/env bash\nset -euo pipefail\n\nREPO="${githubRepo}"\necho "Configuring GitHub repository settings for $REPO..."\n\n# 1. Auto-delete head branch when a PR is merged\ngh api -X PATCH "repos/$REPO" -F delete_branch_on_merge=true\n\n# 2. Protect main and production branches\nfor BRANCH in main production; do\n  gh api -X PUT "repos/$REPO/branches/$BRANCH/protection" \\\n    -H "Accept: application/vnd.github+json" \\\n    -f required_status_checks='null' \\\n    -f enforce_admins=true \\\n    -f required_pull_request_reviews='{"required_approving_review_count":1}' \\\n    -f restrictions='null' || true\ndone\n\n# 3. Create isolated initial milestones per app\n${milestoneLines}\n\necho "Done! Verify branch protection rules and required CI status checks in GitHub Settings."\n`,
+      true
+    );
+  }
+
+  writeFile(
+    targetDir,
+    'README.md',
+    `# ${projectName}\n\nInitialized with \`one\`.\n\n- **Project Size**: ${size}\n- **Apps**: ${apps.map((a) => `\`apps/${a}\``).join(', ')}\n- **Team Roles**: ${teamRoles.map((r) => r.name).join(', ')}\n\n## Quick Start\n\n\`\`\`bash\npnpm install\npnpm test\n\`\`\`\n\n## Docs\n\n- [Branching & CI/CD](docs/branching-and-cicd.md)\n- [Per-App Milestones & Releases](docs/milestones.md)\n`
+  );
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  const cfg = await askConfig(opts);
+  scaffoldProject(cfg);
+
+  console.log(`\nCreated "${cfg.projectName}" at ${cfg.targetDir}`);
+  console.log(`  Size:   ${cfg.size}${cfg.size === 'large' ? ` (${cfg.cloud.toUpperCase()})` : ' (Cloudflare Workers + Firebase)'}`);
+  console.log(`  Apps:   ${cfg.apps.join(', ')}`);
+  console.log(`  Team:   ${cfg.teamRoles.map((r) => r.id).join(', ')}`);
+  if (cfg.includeSetupScript) {
+    console.log('\nNext step (after pushing to GitHub):');
+    console.log(`  cd "${cfg.targetDir}" && ./.github/setup-repo.sh`);
+  }
+}
+
+main().catch((err) => {
+  console.error(`\nError: ${err.message}`);
+  process.exit(1);
+});
