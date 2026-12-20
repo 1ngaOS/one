@@ -76,7 +76,7 @@ const TEAM_ROLES = [
     id: 'devops',
     name: 'DevOps Manager',
     file: 'devops.md',
-    summary: 'Path-filtered CI/CD workflows, protected branches, auto-delete merged branches, deployment targets, and milestone releases.'
+    summary: 'Branch-policy CI/CD workflows, protected branches, auto-delete merged branches, deployment targets, and milestone releases.'
   }
 ];
 
@@ -301,142 +301,231 @@ async function askConfig(opts) {
   }
 }
 
-function buildAppWorkflow(app, size, cloud) {
-  const pathFilter =
-    app === 'backend'
-      ? "      - 'apps/backend/**'\n      - '.github/workflows/backend.yml'"
-      : `      - 'apps/${app}/**'\n      - 'packages/**'\n      - 'pnpm-lock.yaml'\n      - '.github/workflows/${app}.yml'`;
-
-  const nodeSetupSteps = `      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11.25.0
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile`;
-
-  const rustSetupSteps = `      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy`;
-
-  const ciSteps =
-    app === 'backend'
-      ? `${rustSetupSteps}
-      - name: Check formatting
-        run: cargo fmt --manifest-path apps/backend/Cargo.toml -- --check
-      - name: Run Clippy
-        run: cargo clippy --manifest-path apps/backend/Cargo.toml -- -D warnings
-      - name: Run tests
-        run: cargo test --manifest-path apps/backend/Cargo.toml`
-      : `${nodeSetupSteps}
-      - name: Lint
-        run: pnpm --filter @agency/${app} lint
-      - name: Format check
-        run: pnpm --filter @agency/${app} format:check
-      - name: Type check
-        run: pnpm --filter @agency/${app} typecheck
-      - name: Test
-        run: pnpm --filter @agency/${app} test
-      - name: Build
-        run: pnpm --filter @agency/${app} build`;
-
+function buildDeployWorkflow({ apps, size, cloud, githubRepo }) {
+  const cloudLabel = cloud.toUpperCase();
   const cloudHint =
     cloud === 'aws'
       ? 'AWS ECS/Fargate or S3 + CloudFront'
       : cloud === 'azure'
         ? 'Azure Container Apps or App Service'
         : 'Google Cloud Run';
+  const hasBackend = apps.includes('backend');
+  const hasMobile = apps.includes('mobile');
+  const hasBrowserApps = apps.includes('web') || apps.includes('admin');
+  const matrixApps = apps.join(', ');
+  const workflowName = size === 'small' ? 'Build and deploy Cloudflare Workers' : `Build and deploy apps (${cloudLabel})`;
+
+  const nodeIf = hasBackend ? "        if: matrix.app != 'backend'\n" : '';
+  const rustIf = hasBackend ? "        if: matrix.app == 'backend'\n" : '';
+  const browserAppCondition = "matrix.app == 'web' || matrix.app == 'admin'";
+
+  const nodeSetupSteps = `      - name: Setup pnpm
+${nodeIf}        uses: pnpm/action-setup@v6
+        with:
+          version: 11.25.0
+      - name: Setup Node.js
+${nodeIf}        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+${nodeIf}        run: pnpm install --frozen-lockfile`;
+
+  const rustSetupSteps = `      - name: Install Rust toolchain
+${rustIf}        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy`;
+
+  const appChecks = `${nodeSetupSteps}
+      - name: Lint
+${nodeIf}        run: pnpm --filter @agency/\${{ matrix.app }} lint
+      - name: Format check
+${nodeIf}        run: pnpm --filter @agency/\${{ matrix.app }} format:check
+      - name: Type check
+${nodeIf}        run: pnpm --filter @agency/\${{ matrix.app }} typecheck
+      - name: Test
+${nodeIf}        run: pnpm --filter @agency/\${{ matrix.app }} test
+      - name: Build
+${nodeIf}        run: pnpm --filter @agency/\${{ matrix.app }} build${
+    hasBackend
+      ? `
+${rustSetupSteps}
+      - name: Check formatting
+${rustIf}        run: cargo fmt --manifest-path apps/backend/Cargo.toml -- --check
+      - name: Run Clippy
+${rustIf}        run: cargo clippy --manifest-path apps/backend/Cargo.toml -- -D warnings
+      - name: Run tests
+${rustIf}        run: cargo test --manifest-path apps/backend/Cargo.toml`
+      : ''
+  }`;
 
   const deploySteps = (envName) => {
-    if (app === 'mobile') {
-      const group = envName === 'production' ? 'production-testers' : 'staging-testers';
-      return `${nodeSetupSteps}
-      - name: Build
-        run: pnpm --filter @agency/mobile build
-      - name: Deploy mobile to Firebase App Distribution (${envName})
-        env:
-          FIREBASE_APP_ID: \${{ secrets.FIREBASE_MOBILE_APP_ID_${envName.toUpperCase()} }}
-          FIREBASE_TOKEN: \${{ secrets.FIREBASE_TOKEN }}
-        run: |
-          echo "Deploying apps/mobile (${envName}) to Firebase App Distribution group: ${group}"
-          # Publish a native APK/IPA (for example via expo prebuild + Gradle or eas build):
-          # npx firebase-tools appdistribution:distribute <app.apk|app.ipa> --app "$FIREBASE_APP_ID" --groups "${group}"`;
-    }
-    if (app === 'backend') {
-      return `${rustSetupSteps}
-      - name: Build release binary
-        run: cargo build --release --manifest-path apps/backend/Cargo.toml
-      - name: Deploy backend to ${cloud.toUpperCase()} (${envName})
-        run: |
-          echo "Built apps/backend release binary for ${cloud.toUpperCase()} (${envName})."
-          # Configure ${cloud.toUpperCase()} OIDC authentication and deploy the binary/container (e.g. ${cloudHint}) here.`;
-    }
-    if (size === 'small') {
-      return `${nodeSetupSteps}
-      - name: Build
-        run: pnpm --filter @agency/${app} build
-      - name: Deploy ${app} to Cloudflare Workers (${envName})
+    const envLabel = envName === 'production' ? 'production' : 'preview';
+    const secretSuffix = envName.toUpperCase();
+    const group = envName === 'production' ? 'production-testers' : 'preview-testers';
+    const steps = [];
+    if (hasBrowserApps) {
+      if (size === 'small') {
+        steps.push(`      - name: Deploy \${{ matrix.app }} to Cloudflare Workers (${envLabel})
+        if: ${browserAppCondition}
+        working-directory: apps/\${{ matrix.app }}
         env:
           CLOUDFLARE_API_TOKEN: \${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: \${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm deploy:${envLabel}`);
+      } else {
+        steps.push(`      - name: Build \${{ matrix.app }}
+        if: ${browserAppCondition}
+        run: pnpm --filter @agency/\${{ matrix.app }} build
+      - name: Deploy \${{ matrix.app }} to ${cloudLabel} (${envLabel})
+        if: ${browserAppCondition}
         run: |
-          pnpm --filter @agency/${app} exec wrangler deploy --env ${envName}`;
+          echo "Built apps/\${{ matrix.app }} for ${cloudLabel} (${envLabel})."
+          # Configure ${cloudLabel} OIDC authentication and deploy the output (e.g. ${cloudHint}) here.`);
+      }
     }
-    return `${nodeSetupSteps}
-      - name: Build
-        run: pnpm --filter @agency/${app} build
-      - name: Deploy ${app} to ${cloud.toUpperCase()} (${envName})
+    if (hasBackend) {
+      steps.push(`      - name: Build release binary
+        if: matrix.app == 'backend'
+        run: cargo build --release --manifest-path apps/backend/Cargo.toml
+      - name: Deploy backend to ${cloudLabel} (${envLabel})
+        if: matrix.app == 'backend'
         run: |
-          echo "Built apps/${app} for ${cloud.toUpperCase()} (${envName})."
-          # Configure ${cloud.toUpperCase()} OIDC authentication and deploy the output (e.g. ${cloudHint}) here.`;
+          echo "Built apps/backend release binary for ${cloudLabel} (${envLabel})."
+          # Configure ${cloudLabel} OIDC authentication and deploy the binary/container (e.g. ${cloudHint}) here.`);
+    }
+    if (hasMobile) {
+      steps.push(`      - name: Build mobile app
+        if: matrix.app == 'mobile'
+        run: pnpm --filter @agency/mobile build
+      - name: Deploy mobile to Firebase App Distribution (${envLabel})
+        if: matrix.app == 'mobile'
+        env:
+          FIREBASE_APP_ID: \${{ secrets.FIREBASE_MOBILE_APP_ID_${secretSuffix} }}
+          FIREBASE_TOKEN: \${{ secrets.FIREBASE_TOKEN }}
+        run: |
+          echo "Deploying apps/mobile (${envLabel}) to Firebase App Distribution group: ${group}"
+          # Publish a native APK/IPA (for example via expo prebuild + Gradle or eas build):
+          # npx firebase-tools appdistribution:distribute <app.apk|app.ipa> --app "$FIREBASE_APP_ID" --groups "${group}"`);
+    }
+    return `${nodeSetupSteps}${hasBackend ? `\n${rustSetupSteps}` : ''}\n${steps.join('\n')}`;
   };
 
-  return `name: ${app} CI/CD
+  return `name: ${workflowName}
 
 on:
   pull_request:
-    branches: [main, production]
-    paths:
-${pathFilter}
+    types: [opened, reopened, synchronize, edited]
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
   push:
     branches: [main, production]
-    paths:
-${pathFilter}
 
-concurrency:
-  group: ${app}-\${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 jobs:
-  ci:
-    name: CI checks (${app})
+  branch-policy:
+    name: PR branch policy
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-${ciSteps}
+      - name: Validate PR direction
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const base = pr.base.ref;
+            const head = pr.head.ref;
+            const sameRepo = pr.head.repo?.full_name === \`\${context.repo.owner}/\${context.repo.repo}\`;
+            const featureDirection = base === 'main' && head !== 'main' && head !== 'production';
+            const releaseDirection = base === 'production' && head === 'main';
+            const validDirection = featureDirection || releaseDirection;
+
+            if (sameRepo && validDirection) {
+              core.info(\`Allowed PR: \${head} → \${base}\`);
+              return;
+            }
+
+            const reason = !sameRepo
+              ? 'PR branches must be created in ${githubRepo}.'
+              : 'Feature and issue PRs must target main; only main may target production.';
+
+            core.setFailed(reason);
+
+  close-invalid-prs:
+    name: Close invalid PRs
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Close PRs outside the branch flow
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const base = pr.base.ref;
+            const head = pr.head.ref;
+            const sameRepo = pr.head.repo?.full_name === \`\${context.repo.owner}/\${context.repo.repo}\`;
+            const validDirection = (base === 'main' && head !== 'main' && head !== 'production') || (base === 'production' && head === 'main');
+
+            if (sameRepo && validDirection) {
+              core.info(\`Allowed PR: \${head} → \${base}\`);
+              return;
+            }
+
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              state: 'closed'
+            });
+            core.info('Closed PR because it does not follow the ${githubRepo} branch flow.');
+
+  build:
+    name: Build \${{ matrix.app }}
+    if: github.event_name == 'pull_request' && needs.branch-policy.result == 'success'
+    needs: [branch-policy]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [${matrixApps}]
+    steps:
+      - uses: actions/checkout@v5
+${appChecks}
 
   deploy-preview:
-    name: Deploy ${app} to preview/staging
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Deploy \${{ matrix.app }} preview
+    if: github.event_name == 'push' && github.ref_name == 'main'
     runs-on: ubuntu-latest
-    environment: staging
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [${matrixApps}]
     steps:
-      - uses: actions/checkout@v4
-${deploySteps('staging')}
+      - uses: actions/checkout@v5
+${deploySteps('preview')}
 
   deploy-production:
-    name: Deploy ${app} to production
-    if: github.event_name == 'push' && github.ref == 'refs/heads/production'
+    name: Deploy \${{ matrix.app }} production
+    if: github.event_name == 'push' && github.ref_name == 'production'
     runs-on: ubuntu-latest
-    environment: production
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [${matrixApps}]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 ${deploySteps('production')}
 `;
 }
@@ -461,7 +550,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Check milestone completion and publish release
         uses: actions/github-script@v7
@@ -675,7 +764,7 @@ worker-configuration.d.ts
   writeFile(
     targetDir,
     '.env.example',
-    `# Supabase\nSUPABASE_URL=https://your-project.supabase.co\nSUPABASE_ANON_KEY=replace-me\nSUPABASE_SERVICE_ROLE_KEY=replace-me-server-only\n\n# Cloudflare (Small projects)\nCLOUDFLARE_ACCOUNT_ID=replace-me\nCLOUDFLARE_API_TOKEN=replace-me\n\n# Firebase App Distribution (Mobile)\nFIREBASE_MOBILE_APP_ID_STAGING=replace-me\nFIREBASE_MOBILE_APP_ID_PRODUCTION=replace-me\nFIREBASE_TOKEN=replace-me\n${size === 'large' ? `\n# Cloud (${cloud.toUpperCase()}) & Rust Backend\nBACKEND_PORT=8080\nDATABASE_URL=postgres://user:pass@localhost:5432/app\n` : ''}`
+    `# Supabase\nSUPABASE_URL=https://your-project.supabase.co\nSUPABASE_ANON_KEY=replace-me\nSUPABASE_SERVICE_ROLE_KEY=replace-me-server-only\n\n# Cloudflare (Small projects)\nCLOUDFLARE_ACCOUNT_ID=replace-me\nCLOUDFLARE_API_TOKEN=replace-me\n\n# Firebase App Distribution (Mobile)\nFIREBASE_MOBILE_APP_ID_PREVIEW=replace-me\nFIREBASE_MOBILE_APP_ID_PRODUCTION=replace-me\nFIREBASE_TOKEN=replace-me\n${size === 'large' ? `\n# Cloud (${cloud.toUpperCase()}) & Rust Backend\nBACKEND_PORT=8080\nDATABASE_URL=postgres://user:pass@localhost:5432/app\n` : ''}`
   );
 
   // Shared TypeScript workspace package & Supabase placeholder
@@ -709,16 +798,20 @@ worker-configuration.d.ts
               : 'React Router + Cloudflare Workers'
             : 'React Native (Expo)';
       const devCommand = app === 'mobile' ? 'pnpm --filter @agency/mobile start' : `pnpm --filter @agency/${app} dev`;
+      const deployCommands =
+        size === 'small' && (app === 'web' || app === 'admin')
+          ? `pnpm --filter @agency/${app} deploy:preview\npnpm --filter @agency/${app} deploy:production\n`
+          : '';
       writeFile(
         targetDir,
         `apps/${app}/README.md`,
-        `# apps/${app} (${framework})\n\nPart of the \`${projectName}\` pnpm workspace. Initialized with TypeScript, ESLint, Prettier, Vitest/Jest, and real build tooling.\n\n## Commands\n\n\`\`\`bash\n${devCommand}\npnpm --filter @agency/${app} lint\npnpm --filter @agency/${app} format:check\npnpm --filter @agency/${app} typecheck\npnpm --filter @agency/${app} test\npnpm --filter @agency/${app} build\n\`\`\`\n\n- Milestone prefix: \`${app}: vX.Y.Z - <title>\`\n- Release tag format: \`${app}-vX.Y.Z\`\n`
+        `# apps/${app} (${framework})\n\nPart of the \`${projectName}\` pnpm workspace. Initialized with TypeScript, ESLint, Prettier, Vitest/Jest, and real build tooling.\n\n## Commands\n\n\`\`\`bash\n${devCommand}\npnpm --filter @agency/${app} lint\npnpm --filter @agency/${app} format:check\npnpm --filter @agency/${app} typecheck\npnpm --filter @agency/${app} test\npnpm --filter @agency/${app} build\n${deployCommands}\`\`\`\n\n- Milestone prefix: \`${app}: vX.Y.Z - <title>\`\n- Release tag format: \`${app}-vX.Y.Z\`\n`
       );
     }
-
-    // Per-app GitHub Actions workflow
-    writeFile(targetDir, `.github/workflows/${app}.yml`, buildAppWorkflow(app, size, cloud));
   }
+
+  // Unified RTS-style branch-policy CI/CD workflow with per-app matrix deploys
+  writeFile(targetDir, '.github/workflows/deploy.yml', buildDeployWorkflow({ apps, size, cloud, githubRepo }));
 
   // Milestone completion release workflow
   writeFile(targetDir, '.github/workflows/milestone-release.yml', buildMilestoneReleaseWorkflow());
@@ -732,7 +825,7 @@ worker-configuration.d.ts
   writeFile(
     targetDir,
     '.github/PULL_REQUEST_TEMPLATE.md',
-    `## Summary\nDescribe what changed and which app(s) are affected.\n\n## Linked Issue & Milestone\n- Closes #<issue>\n- App Milestone: \`<app>: vX.Y.Z - <summary>\`\n\n## Agency Checklist\n- [ ] PR CI checks pass (lint, format, typecheck, test, build)\n- [ ] Scoped to the intended app milestone\n- [ ] No secrets or credentials committed\n- [ ] Supabase RLS / auth rules updated if schema changed\n`
+    `## Summary\nDescribe what changed and which app(s) are affected.\n\n## Branch flow\n- Feature or issue PR: target \`main\`.\n- Release PR: source \`main\`, target \`production\`.\n- Start the work branch from the latest \`main\` branch.\n\n## Linked Issue & Milestone\n- Closes #<issue>\n- App Milestone: \`<app>: vX.Y.Z - <summary>\`\n\n## Review\n- [ ] PR CI checks pass (lint, format, typecheck, test, build).\n- [ ] The source branch is up to date with the target.\n- [ ] Scoped to the intended app milestone.\n- [ ] No secrets or credentials committed.\n- [ ] Supabase RLS / auth rules updated if schema changed.\n`
   );
 
   // Team docs (only selected roles)
@@ -753,7 +846,7 @@ worker-configuration.d.ts
   writeFile(
     targetDir,
     'docs/branching-and-cicd.md',
-    `# Branching & CI/CD\n\n- **Protected branches**: \`main\` and \`production\`\n- **Auto-delete merged branches**: \`delete_branch_on_merge: true\`\n- **PR opened/updated**: CI checks only (lint, format, typecheck, test, build) for changed apps\n- **Merge to \`main\`**: Deploy changed apps to preview/staging\n- **Merge from \`main\` to \`production\`**: Deploy changed apps to production\n`
+    `# Branching & CI/CD\n\nThe generated workflow (\`.github/workflows/deploy.yml\`) follows the RTS branch flow:\n\n- **Protected branches**: \`main\` (default and preview deployments) and \`production\` (production deployments)\n- **Auto-delete merged branches**: \`delete_branch_on_merge: true\`\n- **Feature and issue work**: branch from the latest \`main\`, open PRs with base \`main\`; only \`main\` may target \`production\`\n- **Invalid PRs**: \`PR branch policy\` fails PRs outside the branch flow and \`Close invalid PRs\` closes them\n- **PR opened/updated**: matrix \`Build <app>\` runs lint, format check, typecheck, test, and build; the backend matrix entry runs \`cargo fmt\`, Clippy, and \`cargo test\`\n- **Merge to \`main\`**: \`Deploy <app> preview\` deploys the preview environment (Cloudflare Workers with \`wrangler deploy --env preview\`, Firebase App Distribution, or the configured cloud target)\n- **Merge \`main\` to \`production\`**: \`Deploy <app> production\` deploys production\n- **Local deploys**: from \`apps/web\` or \`apps/admin\` (small projects), run \`pnpm deploy:preview\` or \`pnpm deploy:production\`\n- **Required secrets**: \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` for Cloudflare Workers; \`FIREBASE_TOKEN\` plus \`FIREBASE_MOBILE_APP_ID_PREVIEW\` / \`FIREBASE_MOBILE_APP_ID_PRODUCTION\` for mobile\n`
   );
 
   // Optional GitHub repo bootstrap script
@@ -768,6 +861,21 @@ worker-configuration.d.ts
       true
     );
   }
+
+  const cloudLabel = cloud.toUpperCase();
+  const cloudHint =
+    cloud === 'aws'
+      ? 'AWS ECS/Fargate or S3 + CloudFront'
+      : cloud === 'azure'
+        ? 'Azure Container Apps or App Service'
+        : 'Google Cloud Run';
+  const deploymentNotes =
+    size === 'small'
+      ? `- \`apps/web\` and \`apps/admin\` deploy to Cloudflare Workers (\`wrangler deploy --env preview|production\`) from the workflow or locally with \`pnpm deploy:preview\` / \`pnpm deploy:production\`, using \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\`.
+- \`apps/mobile\` deploys to Firebase App Distribution using \`FIREBASE_TOKEN\` and \`FIREBASE_MOBILE_APP_ID_PREVIEW\` / \`FIREBASE_MOBILE_APP_ID_PRODUCTION\`.`
+      : `- \`apps/web\` and \`apps/admin\` build and deploy to ${cloudLabel} (configure the provider OIDC deploy step in the workflow; see \`${cloudHint}\`).
+- \`apps/backend\` builds a release binary and deploys to ${cloudLabel}.
+- \`apps/mobile\` deploys to Firebase App Distribution using \`FIREBASE_TOKEN\` and \`FIREBASE_MOBILE_APP_ID_PREVIEW\` / \`FIREBASE_MOBILE_APP_ID_PRODUCTION\`.`;
 
   writeFile(
     targetDir,
@@ -805,8 +913,21 @@ pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm build
 ## App Stacks
 
 - \`apps/web\` — SvelteKit (Svelte 5) + TypeScript + Vite${size === 'large' ? ' + Node adapter' : ' + Cloudflare Workers'}
-- \`apps/admin\` — React Router + TypeScript + Vite + Tailwind CSS${size === 'large' ? ' + Node server' : ' + Cloudflare Workers'}
+- \`apps/admin\` — React Router + TypeScript + Vite${size === 'large' ? ' + Node server' : ' + Cloudflare Workers'}
 - \`apps/mobile\` — React Native (Expo) + TypeScript${apps.includes('backend') ? '\n- `apps/backend` — Rust (Axum + Tokio) HTTP service with /health endpoint' : ''}
+
+## Branch and pull request flow
+
+- Keep \`main\` as the repository default and preview deployment branch. Do feature or issue work on a branch created from the latest \`main\` branch.
+- Open feature and issue pull requests with base \`main\`. Only \`main\` may target \`production\`; the workflow closes pull requests with any other branch direction.
+- Require one approval and passing CI checks before merging into either protected branch. Keep the source branch up to date with its target before merge.
+- Merge feature pull requests into \`main\` to deploy the preview environment. After preview review, open a PR from \`main\` to \`production\` to deploy production when merged.
+
+## Deployments
+
+The GitHub Actions workflow (\`.github/workflows/deploy.yml\`) runs the branch policy check and builds and tests every app on pull requests, then deploys on pushes to \`main\` (preview) and \`production\` (production):
+
+${deploymentNotes}
 
 ## Docs
 

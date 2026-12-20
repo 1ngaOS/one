@@ -13,6 +13,8 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "deploy": "pnpm run build && wrangler deploy",
+    "deploy:preview": "pnpm run build && wrangler deploy --env preview",
+    "deploy:production": "pnpm run build && wrangler deploy --env production",
     "cf-typegen": "wrangler types",
     "postinstall": "wrangler types"
   },

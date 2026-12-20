@@ -29,10 +29,11 @@ npx github:1ngaOS/one \
   - `apps/mobile` — React Native (Expo) + TypeScript + ESLint + Prettier + Jest + Testing Library
   - `apps/backend` — Rust (Axum + Tokio) HTTP service with `GET /` and `GET /health`, real integration tests, and Cargo formatting/Clippy checks (added automatically for `large` projects)
 - **Shared workspace package** (`packages/shared`) — TypeScript source, tests, ESLint, Prettier, and a real `tsc` build
-- **Per-app path-filtered GitHub Actions workflows** (`.github/workflows/<app>.yml`):
-  - PR opened/updated: CI checks only (`lint`, `format:check`, `typecheck`, `test`, `build`; `cargo fmt`/`clippy`/`test` for backend)
-  - Merge to `main`: install, build, and deploy preview/staging (Cloudflare Workers via Wrangler, Rust release build, or Firebase App Distribution)
-  - Merge from `main` to `production`: install, build, and deploy production
+- **RTS-style GitHub Actions CI/CD** (`.github/workflows/deploy.yml`, single matrix workflow for the selected apps):
+  - Branch policy enforces feature/issue PRs into `main` and only `main` → `production`; invalid PRs fail the policy check and are closed automatically
+  - PR opened/updated: matrix `Build <app>` runs `lint`, `format:check`, `typecheck`, `test`, `build` (`cargo fmt`/`clippy`/`test` for backend)
+  - Merge to `main`: matrix `Deploy <app> preview` (Cloudflare Workers via `pnpm deploy:preview`, Firebase App Distribution, or the configured cloud target)
+  - Merge from `main` to `production`: matrix `Deploy <app> production` (Cloudflare Workers via `pnpm deploy:production`, Firebase App Distribution, or the configured cloud target)
 - **Automated milestone-completion release workflow** (`.github/workflows/milestone-release.yml`) using `<app>-v<semver>` tags, grouped closed issues, and contributor credits
 - **Repo governance script** (`.github/setup-repo.sh`) to enable `delete_branch_on_merge`, protect `main` and `production`, and create isolated initial milestones per app
 - **Team role briefs** (`docs/team/*.md`) for the selected agency roles

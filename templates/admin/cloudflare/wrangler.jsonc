@@ -11,11 +11,11 @@
   },
   "upload_source_maps": true,
   "env": {
-    "staging": {
-      "name": "__PROJECT_NAME__-admin-staging",
+    "preview": {
+      "name": "__PROJECT_NAME__-admin-preview",
     },
     "production": {
-      "name": "__PROJECT_NAME__-admin-prod",
+      "name": "__PROJECT_NAME__-admin",
     },
   },
 }
