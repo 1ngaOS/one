@@ -25,7 +25,7 @@ npx github:1ngaOS/one \
 - **pnpm 11 workspace** (`pnpm-workspace.yaml` with build-script allowlists, root `package.json` with workspace-wide `lint`, `format:check`, `typecheck`, `test`, `build` scripts, `supabase/`)
 - **Real initialized apps under `apps/`** (copied from embedded templates, not placeholder folders):
   - `apps/web` — SvelteKit + Svelte 5 + TypeScript + Vite + ESLint + Prettier + Vitest (`@sveltejs/adapter-cloudflare` + `wrangler.toml` for small projects; `@sveltejs/adapter-node` + `Dockerfile` for large projects)
-  - `apps/admin` — React Router + React 19 + TypeScript + Vite + Tailwind CSS + ESLint + Prettier + Vitest (Cloudflare Workers + `wrangler.jsonc` for small projects; Node server + `Dockerfile` for large projects)
+  - `apps/admin` — React Router + React 19 + TypeScript + Vite + ESLint + Prettier + Vitest, with a first-run onboarding wizard, live color/theme customization, request workflow, customers, team invites, and local browser persistence (Cloudflare Workers + `wrangler.jsonc` for small projects; Node server + `Dockerfile` for large projects)
   - `apps/mobile` — React Native (Expo) + TypeScript + ESLint + Prettier + Jest + Testing Library
   - `apps/backend` — Rust (Axum + Tokio) HTTP service with `GET /` and `GET /health`, real integration tests, and Cargo formatting/Clippy checks (added automatically for `large` projects)
 - **Shared workspace package** (`packages/shared`) — TypeScript source, tests, ESLint, Prettier, and a real `tsc` build
