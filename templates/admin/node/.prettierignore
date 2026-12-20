@@ -1,0 +1,8 @@
+build
+dist
+.react-router
+node_modules
+pnpm-lock.yaml
+worker-configuration.d.ts
+Dockerfile
+.dockerignore

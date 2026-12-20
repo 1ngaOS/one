@@ -5,6 +5,35 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
+import { fileURLToPath } from 'node:url';
+
+const TEMPLATES_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'templates');
+const BINARY_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.ico',
+  '.webp',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+  '.pdf'
+]);
+const SKIPPED_TEMPLATE_ENTRIES = new Set([
+  'node_modules',
+  '.git',
+  '.svelte-kit',
+  '.wrangler',
+  '.cloudflare',
+  '.react-router',
+  '.expo',
+  'dist',
+  'build',
+  'target'
+]);
+const TEMPLATE_ENTRY_RENAMES = new Map([['gitignore', '.gitignore']]);
 
 const TEAM_ROLES = [
   {
@@ -53,11 +82,12 @@ const TEAM_ROLES = [
 
 function parseArgs(argv) {
   const args = argv.slice(2);
-  const opts = { help: false, yes: false, dir: null, name: null, size: null, cloud: null, apps: null, team: null, repo: null, createRepo: false, visibility: 'private' };
+  const opts = { help: false, yes: false, skipInstall: false, dir: null, name: null, size: null, cloud: null, apps: null, team: null, repo: null, createRepo: false, visibility: 'private' };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--yes' || arg === '-y') opts.yes = true;
+    else if (arg === '--skip-install') opts.skipInstall = true;
     else if (arg === '--dir' && args[i + 1]) opts.dir = args[++i];
     else if (arg === '--name' && args[i + 1]) opts.name = args[++i];
     else if (arg === '--size' && args[i + 1]) opts.size = args[++i].toLowerCase();
@@ -88,6 +118,7 @@ Options:
   --repo <owner/name>       Optional GitHub repository slug for setup script
   --create-repo             Create the GitHub repository via gh CLI after git init
   --visibility <priv|pub>   GitHub repo visibility: private (default) or public
+  --skip-install            Skip pnpm install (lockfile and node_modules)
   -y, --yes                 Accept defaults for unspecified options (non-interactive)
   -h, --help                Show this help message
 `);
@@ -116,6 +147,66 @@ function writeFile(root, relPath, content, executable = false) {
   }
 }
 
+function copyDirectory(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    if (SKIPPED_TEMPLATE_ENTRIES.has(entry.name)) continue;
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, TEMPLATE_ENTRY_RENAMES.get(entry.name) ?? entry.name);
+    if (entry.isDirectory()) {
+      copyDirectory(srcPath, destPath);
+    } else if (entry.isSymbolicLink()) {
+      fs.symlinkSync(fs.readlinkSync(srcPath), destPath);
+    } else {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function applyTemplateTokens(root, tokens) {
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const fullPath = path.join(root, entry.name);
+    if (entry.isDirectory()) {
+      applyTemplateTokens(fullPath, tokens);
+      continue;
+    }
+    if (BINARY_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+    let content;
+    try {
+      content = fs.readFileSync(fullPath, 'utf8');
+    } catch {
+      continue;
+    }
+    let updated = content;
+    for (const [token, value] of Object.entries(tokens)) {
+      if (updated.includes(token)) updated = updated.split(token).join(value);
+    }
+    if (updated !== content) fs.writeFileSync(fullPath, updated, 'utf8');
+  }
+}
+
+function appTemplateTokens(projectName, app) {
+  const compact = projectName.replace(/[^a-z0-9]/gi, '');
+  const crateBase = projectName.replace(/-/g, '_').replace(/[^a-zA-Z0-9_]/g, '_');
+  const safeCrate = /^[0-9]/.test(crateBase) ? `app_${crateBase}` : crateBase;
+  const safeBundle = !compact ? 'agencyapp' : /^[0-9]/.test(compact) ? `app${compact}` : compact;
+  return {
+    __PROJECT_NAME__: projectName,
+    __APP_NAME__: app,
+    __PACKAGE_NAME__: `@agency/${app}`,
+    __BUNDLE_ID__: safeBundle,
+    __CRATE_IDENT__: `${safeCrate}_backend`
+  };
+}
+
+function resolveAppTemplate(app, size) {
+  if (app === 'web') return path.join(TEMPLATES_ROOT, 'web', size === 'large' ? 'node' : 'cloudflare');
+  if (app === 'admin') return path.join(TEMPLATES_ROOT, 'admin', size === 'large' ? 'node' : 'cloudflare');
+  if (app === 'mobile') return path.join(TEMPLATES_ROOT, 'mobile');
+  if (app === 'backend') return path.join(TEMPLATES_ROOT, 'backend');
+  throw new Error(`Unknown app template: ${app}`);
+}
+
 async function askConfig(opts) {
   if (opts.yes) {
     const name = slugify(opts.name || 'my-agency-app');
@@ -136,7 +227,8 @@ async function askConfig(opts) {
       githubRepo: opts.repo || `1ngaOS/${name}`,
       includeSetupScript: true,
       createGithubRepo: opts.createRepo,
-      repoVisibility: opts.visibility === 'public' ? 'public' : 'private'
+      repoVisibility: opts.visibility === 'public' ? 'public' : 'private',
+      skipInstall: opts.skipInstall
     };
   }
 
@@ -203,7 +295,7 @@ async function askConfig(opts) {
       repoVisibility = visAnswer === 'public' ? 'public' : 'private';
     }
 
-    return { projectName, targetDir, size, cloud, apps, teamRoles, githubRepo, includeSetupScript, createGithubRepo, repoVisibility };
+    return { projectName, targetDir, size, cloud, apps, teamRoles, githubRepo, includeSetupScript, createGithubRepo, repoVisibility, skipInstall: opts.skipInstall };
   } finally {
     rl.close();
   }
@@ -215,29 +307,33 @@ function buildAppWorkflow(app, size, cloud) {
       ? "      - 'apps/backend/**'\n      - '.github/workflows/backend.yml'"
       : `      - 'apps/${app}/**'\n      - 'packages/**'\n      - 'pnpm-lock.yaml'\n      - '.github/workflows/${app}.yml'`;
 
-  const ciSteps =
-    app === 'backend'
-      ? `      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Check formatting
-        run: cargo fmt --manifest-path apps/backend/Cargo.toml -- --check
-      - name: Run Clippy
-        run: cargo clippy --manifest-path apps/backend/Cargo.toml -- -D warnings
-      - name: Run tests
-        run: cargo test --manifest-path apps/backend/Cargo.toml`
-      : `      - name: Setup pnpm
+  const nodeSetupSteps = `      - name: Setup pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 9
+          version: 11.25.0
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile`;
+
+  const rustSetupSteps = `      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy`;
+
+  const ciSteps =
+    app === 'backend'
+      ? `${rustSetupSteps}
+      - name: Check formatting
+        run: cargo fmt --manifest-path apps/backend/Cargo.toml -- --check
+      - name: Run Clippy
+        run: cargo clippy --manifest-path apps/backend/Cargo.toml -- -D warnings
+      - name: Run tests
+        run: cargo test --manifest-path apps/backend/Cargo.toml`
+      : `${nodeSetupSteps}
       - name: Lint
         run: pnpm --filter @agency/${app} lint
       - name: Format check
@@ -249,30 +345,55 @@ function buildAppWorkflow(app, size, cloud) {
       - name: Build
         run: pnpm --filter @agency/${app} build`;
 
-  const deployStep = (envName) => {
+  const cloudHint =
+    cloud === 'aws'
+      ? 'AWS ECS/Fargate or S3 + CloudFront'
+      : cloud === 'azure'
+        ? 'Azure Container Apps or App Service'
+        : 'Google Cloud Run';
+
+  const deploySteps = (envName) => {
     if (app === 'mobile') {
       const group = envName === 'production' ? 'production-testers' : 'staging-testers';
-      return `      - name: Deploy mobile to Firebase App Distribution (${envName})
+      return `${nodeSetupSteps}
+      - name: Build
+        run: pnpm --filter @agency/mobile build
+      - name: Deploy mobile to Firebase App Distribution (${envName})
         env:
           FIREBASE_APP_ID: \${{ secrets.FIREBASE_MOBILE_APP_ID_${envName.toUpperCase()} }}
           FIREBASE_TOKEN: \${{ secrets.FIREBASE_TOKEN }}
         run: |
           echo "Deploying apps/mobile (${envName}) to Firebase App Distribution group: ${group}"
-          # Replace with built APK/IPA path and firebase-tools command:
-          # npx firebase-tools appdistribution:distribute ./apps/mobile/dist/app.apk --app "$FIREBASE_APP_ID" --groups "${group}"`;
+          # Publish a native APK/IPA (for example via expo prebuild + Gradle or eas build):
+          # npx firebase-tools appdistribution:distribute <app.apk|app.ipa> --app "$FIREBASE_APP_ID" --groups "${group}"`;
+    }
+    if (app === 'backend') {
+      return `${rustSetupSteps}
+      - name: Build release binary
+        run: cargo build --release --manifest-path apps/backend/Cargo.toml
+      - name: Deploy backend to ${cloud.toUpperCase()} (${envName})
+        run: |
+          echo "Built apps/backend release binary for ${cloud.toUpperCase()} (${envName})."
+          # Configure ${cloud.toUpperCase()} OIDC authentication and deploy the binary/container (e.g. ${cloudHint}) here.`;
     }
     if (size === 'small') {
-      return `      - name: Deploy ${app} to Cloudflare Workers (${envName})
+      return `${nodeSetupSteps}
+      - name: Build
+        run: pnpm --filter @agency/${app} build
+      - name: Deploy ${app} to Cloudflare Workers (${envName})
         env:
           CLOUDFLARE_API_TOKEN: \${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: \${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           pnpm --filter @agency/${app} exec wrangler deploy --env ${envName}`;
     }
-    return `      - name: Deploy ${app} to ${cloud.toUpperCase()} (${envName})
+    return `${nodeSetupSteps}
+      - name: Build
+        run: pnpm --filter @agency/${app} build
+      - name: Deploy ${app} to ${cloud.toUpperCase()} (${envName})
         run: |
-          echo "Deploying apps/${app} to ${cloud.toUpperCase()} environment: ${envName}"
-          # Configure ${cloud.toUpperCase()} OIDC login and container/service deploy commands here.`;
+          echo "Built apps/${app} for ${cloud.toUpperCase()} (${envName})."
+          # Configure ${cloud.toUpperCase()} OIDC authentication and deploy the output (e.g. ${cloudHint}) here.`;
   };
 
   return `name: ${app} CI/CD
@@ -307,7 +428,7 @@ ${ciSteps}
     environment: staging
     steps:
       - uses: actions/checkout@v4
-${deployStep('staging')}
+${deploySteps('staging')}
 
   deploy-production:
     name: Deploy ${app} to production
@@ -316,7 +437,7 @@ ${deployStep('staging')}
     environment: production
     steps:
       - uses: actions/checkout@v4
-${deployStep('production')}
+${deploySteps('production')}
 `;
 }
 
@@ -464,15 +585,21 @@ function scaffoldProject(cfg) {
   fs.mkdirSync(targetDir, { recursive: true });
 
   // Root config
-  writeFile(targetDir, 'pnpm-workspace.yaml', `packages:\n  - 'apps/*'\n  - 'packages/*'\n`);
+  writeFile(
+    targetDir,
+    'pnpm-workspace.yaml',
+    `packages:\n  - 'apps/*'\n  - 'packages/*'\n\nallowBuilds:\n  '@parcel/watcher': true\n  esbuild: true\n  workerd: true\n`
+  );
   writeFile(
     targetDir,
     'package.json',
     JSON.stringify(
       {
         name: projectName,
+        version: '0.1.0',
         private: true,
-        packageManager: 'pnpm@9.15.0',
+        packageManager: 'pnpm@11.25.0',
+        engines: { node: '>=22.22.0' },
         scripts: {
           lint: 'pnpm -r lint',
           'format:check': 'pnpm -r format:check',
@@ -507,8 +634,43 @@ function scaffoldProject(cfg) {
   writeFile(
     targetDir,
     '.gitignore',
-    `node_modules/\ndist/\nbuild/\ntarget/\n.env\n.env.local\n.wrangler/\n.DS_Store\n`
+    `node_modules/
+dist/
+build/
+target/
+.env
+.env.local
+.wrangler/
+.svelte-kit/
+.cloudflare/
+.react-router/
+.expo/
+web-build/
+expo-env.d.ts
+worker-configuration.d.ts
+*.tsbuildinfo
+.DS_Store
+`
   );
+
+  if (size === 'large') {
+    writeFile(
+      targetDir,
+      '.dockerignore',
+      `node_modules/
+**/node_modules/
+.git/
+**/target/
+**/dist/
+**/build/
+**/.svelte-kit/
+**/.react-router/
+**/.wrangler/
+**/.cloudflare/
+**/.expo/
+`
+    );
+  }
 
   writeFile(
     targetDir,
@@ -516,85 +678,41 @@ function scaffoldProject(cfg) {
     `# Supabase\nSUPABASE_URL=https://your-project.supabase.co\nSUPABASE_ANON_KEY=replace-me\nSUPABASE_SERVICE_ROLE_KEY=replace-me-server-only\n\n# Cloudflare (Small projects)\nCLOUDFLARE_ACCOUNT_ID=replace-me\nCLOUDFLARE_API_TOKEN=replace-me\n\n# Firebase App Distribution (Mobile)\nFIREBASE_MOBILE_APP_ID_STAGING=replace-me\nFIREBASE_MOBILE_APP_ID_PRODUCTION=replace-me\nFIREBASE_TOKEN=replace-me\n${size === 'large' ? `\n# Cloud (${cloud.toUpperCase()}) & Rust Backend\nBACKEND_PORT=8080\nDATABASE_URL=postgres://user:pass@localhost:5432/app\n` : ''}`
   );
 
-  // Shared package & Supabase placeholder
-  writeFile(
-    targetDir,
-    'packages/shared/package.json',
-    JSON.stringify(
-      {
-        name: '@agency/shared',
-        version: '0.1.0',
-        private: true,
-        type: 'module',
-        main: './src/index.js',
-        scripts: {
-          lint: 'echo "lint ok"',
-          'format:check': 'echo "format ok"',
-          typecheck: 'echo "typecheck ok"',
-          test: 'echo "test ok"',
-          build: 'echo "build ok"'
-        }
-      },
-      null,
-      2
-    ) + '\n'
-  );
-  writeFile(targetDir, 'packages/shared/src/index.js', `export const APP_SCOPES = ${JSON.stringify(apps)};\n`);
+  // Shared TypeScript workspace package & Supabase placeholder
+  const sharedDir = path.join(targetDir, 'packages/shared');
+  copyDirectory(path.join(TEMPLATES_ROOT, 'shared'), sharedDir);
+  const appScopesLiteral = apps.length > 0 ? `[${apps.map((a) => `'${a}'`).join(', ')}]` : '[]';
+  applyTemplateTokens(sharedDir, { __APP_SCOPES__: appScopesLiteral });
   writeFile(targetDir, 'supabase/README.md', `# Supabase\n\nKeep database migrations, seed files, and Row Level Security (RLS) policies in this folder.\n`);
 
-  // Scaffold apps
+  // Scaffold real app initializations from framework templates
   for (const app of apps) {
+    const appDir = path.join(targetDir, 'apps', app);
+    copyDirectory(resolveAppTemplate(app, size), appDir);
+    applyTemplateTokens(appDir, appTemplateTokens(projectName, app));
+
     if (app === 'backend') {
       writeFile(
         targetDir,
-        'apps/backend/Cargo.toml',
-        `[package]\nname = "${projectName}-backend"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n`
-      );
-      writeFile(
-        targetDir,
-        'apps/backend/src/main.rs',
-        `fn main() {\n    println!("${projectName} Rust backend initialized");\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn health_smoke_test() {\n        assert_eq!(2 + 2, 4);\n    }\n}\n`
-      );
-      writeFile(
-        targetDir,
         'apps/backend/README.md',
-        `# apps/backend (Rust)\n\nDedicated Rust backend deployed to **${cloud.toUpperCase()}**.\n`
+        `# apps/backend (Rust)\n\nDedicated Rust (Axum) backend deployed to **${cloud.toUpperCase()}**.\n\n## Commands\n\n\`\`\`bash\ncargo fmt --manifest-path apps/backend/Cargo.toml --check\ncargo clippy --manifest-path apps/backend/Cargo.toml -- -D warnings\ncargo test --manifest-path apps/backend/Cargo.toml\ncargo run --manifest-path apps/backend/Cargo.toml\n\`\`\`\n\n- Health endpoint: \`GET /health\` (listens on \`BACKEND_PORT\`, default \`8080\`)\n- Milestone prefix: \`backend: vX.Y.Z - <title>\`\n- Release tag format: \`backend-vX.Y.Z\`\n`
       );
     } else {
-      const framework = app === 'web' ? 'Svelte' : app === 'admin' ? 'React Router 7' : 'React Native';
-      writeFile(
-        targetDir,
-        `apps/${app}/package.json`,
-        JSON.stringify(
-          {
-            name: `@agency/${app}`,
-            version: '0.1.0',
-            private: true,
-            type: 'module',
-            scripts: {
-              dev: `echo "Start ${framework} dev server for apps/${app}"`,
-              lint: `echo "Lint apps/${app} (${framework})"`,
-              'format:check': `echo "Format check apps/${app}"`,
-              typecheck: `echo "Typecheck apps/${app}"`,
-              test: `echo "Test apps/${app}"`,
-              build: `echo "Build apps/${app}"`
-            }
-          },
-          null,
-          2
-        ) + '\n'
-      );
-      if (size === 'small' && (app === 'web' || app === 'admin')) {
-        writeFile(
-          targetDir,
-          `apps/${app}/wrangler.toml`,
-          `name = "${projectName}-${app}"\ncompatibility_date = "2025-01-01"\n\n[env.staging]\nname = "${projectName}-${app}-staging"\n\n[env.production]\nname = "${projectName}-${app}-prod"\n`
-        );
-      }
+      const framework =
+        app === 'web'
+          ? size === 'large'
+            ? 'SvelteKit + adapter-node'
+            : 'SvelteKit + Cloudflare Workers'
+          : app === 'admin'
+            ? size === 'large'
+              ? 'React Router + Node server'
+              : 'React Router + Cloudflare Workers'
+            : 'React Native (Expo)';
+      const devCommand = app === 'mobile' ? 'pnpm --filter @agency/mobile start' : `pnpm --filter @agency/${app} dev`;
       writeFile(
         targetDir,
         `apps/${app}/README.md`,
-        `# apps/${app} (${framework})\n\nPart of the \`${projectName}\` pnpm workspace.\n\n- Milestone prefix: \`${app}: vX.Y.Z - <title>\`\n- Release tag format: \`${app}-vX.Y.Z\`\n`
+        `# apps/${app} (${framework})\n\nPart of the \`${projectName}\` pnpm workspace. Initialized with TypeScript, ESLint, Prettier, Vitest/Jest, and real build tooling.\n\n## Commands\n\n\`\`\`bash\n${devCommand}\npnpm --filter @agency/${app} lint\npnpm --filter @agency/${app} format:check\npnpm --filter @agency/${app} typecheck\npnpm --filter @agency/${app} test\npnpm --filter @agency/${app} build\n\`\`\`\n\n- Milestone prefix: \`${app}: vX.Y.Z - <title>\`\n- Release tag format: \`${app}-vX.Y.Z\`\n`
       );
     }
 
@@ -654,7 +772,47 @@ function scaffoldProject(cfg) {
   writeFile(
     targetDir,
     'README.md',
-    `# ${projectName}\n\nInitialized with \`one\`.\n\n- **Project Size**: ${size}\n- **Apps**: ${apps.map((a) => `\`apps/${a}\``).join(', ')}\n- **Team Roles**: ${teamRoles.map((r) => r.name).join(', ')}\n\n## Quick Start\n\n\`\`\`bash\npnpm install\npnpm test\n\`\`\`\n\n## Docs\n\n- [Branching & CI/CD](docs/branching-and-cicd.md)\n- [Per-App Milestones & Releases](docs/milestones.md)\n`
+    `# ${projectName}
+
+Initialized with \`one\` using real framework initializations (not placeholder packages).
+
+- **Project Size**: ${size}
+- **Apps**: ${apps.map((a) => `\`apps/${a}\``).join(', ')}
+- **Team Roles**: ${teamRoles.map((r) => r.name).join(', ')}
+
+## Quick Start
+
+\`\`\`bash
+# Dependencies are installed during scaffolding; re-run any time with:
+pnpm install
+
+# Run an app in development
+${apps
+  .filter((a) => a !== 'backend')
+  .map((a) => (a === 'mobile' ? 'pnpm --filter @agency/mobile start' : `pnpm --filter @agency/${a} dev`))
+  .join('\n')}${
+    apps.includes('backend')
+      ? `
+# Run the Rust backend
+cargo run --manifest-path apps/backend/Cargo.toml`
+      : ''
+  }
+
+# Workspace-wide checks
+pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm build
+\`\`\`
+
+## App Stacks
+
+- \`apps/web\` — SvelteKit (Svelte 5) + TypeScript + Vite${size === 'large' ? ' + Node adapter' : ' + Cloudflare Workers'}
+- \`apps/admin\` — React Router + TypeScript + Vite + Tailwind CSS${size === 'large' ? ' + Node server' : ' + Cloudflare Workers'}
+- \`apps/mobile\` — React Native (Expo) + TypeScript${apps.includes('backend') ? '\n- `apps/backend` — Rust (Axum + Tokio) HTTP service with /health endpoint' : ''}
+
+## Docs
+
+- [Branching & CI/CD](docs/branching-and-cicd.md)
+- [Per-App Milestones & Releases](docs/milestones.md)
+`
   );
 }
 
@@ -664,6 +822,28 @@ function runCmd(cmd, args, cwd, inherit = false) {
     stdio: inherit ? 'inherit' : 'pipe',
     encoding: 'utf8'
   });
+}
+
+function installWorkspaceDependencies(cfg) {
+  const { targetDir } = cfg;
+  const pnpmCheck = runCmd('pnpm', ['--version'], targetDir);
+  if (pnpmCheck.status !== 0) {
+    console.warn('\nWarning: pnpm was not found on PATH. Install pnpm and run "pnpm install" inside the project.');
+    return false;
+  }
+
+  const version = pnpmCheck.stdout?.trim() || '';
+  console.log(`\nInstalling workspace dependencies with pnpm${version ? ` ${version}` : ''}...`);
+  const installRes = spawnSync('pnpm', ['install'], {
+    cwd: targetDir,
+    stdio: 'inherit'
+  });
+  if (installRes.status !== 0) {
+    console.warn('\nWarning: pnpm install failed. Run "pnpm install" manually inside the project.');
+    return false;
+  }
+  console.log('  Deps:   installed (pnpm-lock.yaml generated)');
+  return true;
 }
 
 function initializeGitAndGithub(cfg) {
@@ -737,10 +917,13 @@ async function main() {
   const cfg = await askConfig(opts);
   scaffoldProject(cfg);
 
-  console.log(`\nCreated "${cfg.projectName}" at ${cfg.targetDir}`);
+  console.log(`\nScaffolded "${cfg.projectName}" at ${cfg.targetDir}`);
   console.log(`  Size:   ${cfg.size}${cfg.size === 'large' ? ` (${cfg.cloud.toUpperCase()})` : ' (Cloudflare Workers + Firebase)'}`);
   console.log(`  Apps:   ${cfg.apps.join(', ')}`);
   console.log(`  Team:   ${cfg.teamRoles.map((r) => r.id).join(', ')}`);
+  if (!cfg.skipInstall) {
+    installWorkspaceDependencies(cfg);
+  }
   const repoCreated = initializeGitAndGithub(cfg);
   if (cfg.includeSetupScript) {
     console.log(repoCreated ? '\nNext step (configure branch protection & milestones):' : '\nNext step (after pushing to GitHub):');
