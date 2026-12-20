@@ -689,8 +689,8 @@ input[type="color"]::-moz-color-swatch {
   border-radius: 50%;
   background: var(--surface-2);
   color: var(--ink-2);
-  font-size: 12.5px;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 650;
 }
 
 .avatar-lg {
@@ -712,8 +712,8 @@ input[type="color"]::-moz-color-swatch {
 }
 
 .brand svg {
-  width: 42px;
-  height: 42px;
+  width: 46px;
+  height: 46px;
   color: var(--accent);
 }
 
@@ -722,19 +722,19 @@ input[type="color"]::-moz-color-swatch {
   min-width: 0;
   overflow: hidden;
   color: var(--ink);
-  font-size: 19px;
-  font-weight: 830;
-  line-height: 1.05;
-  letter-spacing: -0.03em;
+  font-size: 23px;
+  font-weight: 900;
+  line-height: 1;
+  letter-spacing: 0.065em;
   text-overflow: ellipsis;
 }
 
 .brand small {
-  margin-top: 3px;
+  margin-top: 5px;
   color: var(--muted);
   font-size: 9px;
-  font-weight: 650;
-  letter-spacing: 0.14em;
+  font-weight: 580;
+  letter-spacing: 0.13em;
   text-transform: uppercase;
 }
 
@@ -874,8 +874,8 @@ input[type="color"]::-moz-color-swatch {
 
 .sidebar nav {
   display: grid;
-  gap: 8px;
-  margin: 46px 0 36px;
+  gap: 10px;
+  margin: 60px 0 50px;
 }
 
 .side-label {
@@ -920,11 +920,11 @@ input[type="color"]::-moz-color-swatch {
 
 .side-link:hover svg {
   color: var(--accent-on-dark);
-  transform: translateX(3px);
+  transform: translateX(4px) scale(1.09);
 }
 
 .side-link:hover > span:not(.count) {
-  transform: translateX(4px);
+  transform: translateX(5px);
 }
 
 .side-link.active {
@@ -981,7 +981,7 @@ input[type="color"]::-moz-color-swatch {
   gap: 11px;
   min-width: 0;
   margin: auto 22px 0 6px;
-  padding-top: 20px;
+  padding-top: 23px;
   border-top: 1px solid var(--sidebar-line);
   color: #ffffff;
   font-weight: 630;
@@ -998,7 +998,7 @@ input[type="color"]::-moz-color-swatch {
   min-width: 0;
   overflow: hidden;
   color: #f2f2f5;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   text-overflow: ellipsis;
 }
