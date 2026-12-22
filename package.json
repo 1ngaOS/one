@@ -1,13 +1,14 @@
 {
   "name": "one",
   "version": "1.0.0",
-  "description": "Interactive repo initializer for the Software Agency monorepo blueprint (pnpm workspace, Supabase, Svelte, React Router 7, React Native, optional Rust backend, per-app CI/CD, and automated milestone releases).",
+  "description": "Interactive repo initializer for the Software Agency monorepo blueprint (pnpm workspace, Supabase, SvelteKit, React Router, React Native Expo, optional Rust Axum backend, per-app CI/CD, and automated milestone releases).",
   "type": "module",
   "bin": {
     "one": "./bin/one.mjs"
   },
   "files": [
     "bin/",
+    "templates/",
     "README.md"
   ],
   "scripts": {

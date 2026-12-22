@@ -1,0 +1,8 @@
+name = "__PROJECT_NAME__-web"
+compatibility_date = "2026-12-01"
+
+[env.preview]
+name = "__PROJECT_NAME__-web-preview"
+
+[env.production]
+name = "__PROJECT_NAME__-web"

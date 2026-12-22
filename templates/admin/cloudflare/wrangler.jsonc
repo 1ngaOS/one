@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "__PROJECT_NAME__-admin",
+  "compatibility_date": "2026-12-01",
+  "main": "./workers/app.ts",
+  "vars": {
+    "PROJECT_NAME": "__PROJECT_NAME__",
+  },
+  "observability": {
+    "enabled": true,
+  },
+  "upload_source_maps": true,
+  "env": {
+    "preview": {
+      "name": "__PROJECT_NAME__-admin-preview",
+    },
+    "production": {
+      "name": "__PROJECT_NAME__-admin",
+    },
+  },
+}

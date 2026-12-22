@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "__PROJECT_NAME__ Mobile",
+    "slug": "__PROJECT_NAME__-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "scheme": "__BUNDLE_ID__",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.agency.__BUNDLE_ID__"
+    },
+    "android": {
+      "package": "com.agency.__BUNDLE_ID__",
+      "adaptiveIcon": {
+        "backgroundColor": "#E6F4FE",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    }
+  }
+}
