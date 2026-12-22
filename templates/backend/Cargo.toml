@@ -1,5 +1,5 @@
 [package]
-name = "__PROJECT_NAME__-backend"
+name = "__CRATE_NAME__"
 version = "0.1.0"
 edition = "2024"
 

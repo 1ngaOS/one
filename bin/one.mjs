@@ -185,16 +185,37 @@ function applyTemplateTokens(root, tokens) {
   }
 }
 
+function sortCargoLockfile(lockfilePath) {
+  const content = fs.readFileSync(lockfilePath, 'utf8');
+  const marker = '[[package]]';
+  const firstPackage = content.indexOf(marker);
+  if (firstPackage === -1) return;
+  const header = content.slice(0, firstPackage);
+  const blocks = content
+    .slice(firstPackage)
+    .trim()
+    .split(/\n\n(?=\[\[package\]\])/);
+  const keyOf = (block, field) => block.match(new RegExp(`^${field} = "([^"]+)"`, 'm'))?.[1] ?? '';
+  blocks.sort(
+    (a, b) =>
+      keyOf(a, 'name').localeCompare(keyOf(b, 'name')) ||
+      keyOf(a, 'version').localeCompare(keyOf(b, 'version'))
+  );
+  fs.writeFileSync(lockfilePath, `${header}${blocks.join('\n\n')}\n`, 'utf8');
+}
+
 function appTemplateTokens(projectName, app) {
   const compact = projectName.replace(/[^a-z0-9]/gi, '');
   const crateBase = projectName.replace(/-/g, '_').replace(/[^a-zA-Z0-9_]/g, '_');
   const safeCrate = /^[0-9]/.test(crateBase) ? `app_${crateBase}` : crateBase;
   const safeBundle = !compact ? 'agencyapp' : /^[0-9]/.test(compact) ? `app${compact}` : compact;
+  const crateName = /^[0-9]/.test(crateBase) ? `${safeCrate}-backend` : `${projectName}-backend`;
   return {
     __PROJECT_NAME__: projectName,
     __APP_NAME__: app,
     __PACKAGE_NAME__: `@agency/${app}`,
     __BUNDLE_ID__: safeBundle,
+    __CRATE_NAME__: crateName,
     __CRATE_IDENT__: `${safeCrate}_backend`
   };
 }
@@ -353,9 +374,9 @@ ${rustSetupSteps}
       - name: Check formatting
 ${rustIf}        run: cargo fmt --manifest-path apps/backend/Cargo.toml -- --check
       - name: Run Clippy
-${rustIf}        run: cargo clippy --manifest-path apps/backend/Cargo.toml -- -D warnings
+${rustIf}        run: cargo clippy --locked --manifest-path apps/backend/Cargo.toml -- -D warnings
       - name: Run tests
-${rustIf}        run: cargo test --manifest-path apps/backend/Cargo.toml`
+${rustIf}        run: cargo test --locked --manifest-path apps/backend/Cargo.toml`
       : ''
   }`;
 
@@ -387,7 +408,7 @@ ${rustIf}        run: cargo test --manifest-path apps/backend/Cargo.toml`
     if (hasBackend) {
       steps.push(`      - name: Build release binary
         if: matrix.app == 'backend'
-        run: cargo build --release --manifest-path apps/backend/Cargo.toml
+        run: cargo build --locked --release --manifest-path apps/backend/Cargo.toml
       - name: Deploy backend to ${cloudLabel} (${envLabel})
         if: matrix.app == 'backend'
         run: |
@@ -781,6 +802,7 @@ worker-configuration.d.ts
     applyTemplateTokens(appDir, appTemplateTokens(projectName, app));
 
     if (app === 'backend') {
+      sortCargoLockfile(path.join(appDir, 'Cargo.lock'));
       writeFile(
         targetDir,
         'apps/backend/README.md',
@@ -857,7 +879,7 @@ worker-configuration.d.ts
     writeFile(
       targetDir,
       '.github/setup-repo.sh',
-      `#!/usr/bin/env bash\nset -euo pipefail\n\nREPO="${githubRepo}"\necho "Configuring GitHub repository settings for $REPO..."\n\n# 1. Auto-delete head branch when a PR is merged\ngh api -X PATCH "repos/$REPO" -F delete_branch_on_merge=true\n\n# 2. Protect main and production branches\nfor BRANCH in main production; do\n  gh api -X PUT "repos/$REPO/branches/$BRANCH/protection" \\\n    -H "Accept: application/vnd.github+json" \\\n    -f required_status_checks='null' \\\n    -f enforce_admins=true \\\n    -f required_pull_request_reviews='{"required_approving_review_count":1}' \\\n    -f restrictions='null' || true\ndone\n\n# 3. Create isolated initial milestones per app\n${milestoneLines}\n\necho "Done! Verify branch protection rules and required CI status checks in GitHub Settings."\n`,
+      `#!/usr/bin/env bash\nset -euo pipefail\n\nREPO="${githubRepo}"\necho "Configuring GitHub repository settings for $REPO..."\n\n# 1. Auto-delete head branch when a PR is merged\ngh api -X PATCH "repos/$REPO" -F delete_branch_on_merge=true\n\n# 2. Protect main and production branches\nPROTECTION_BODY='{"required_status_checks":null,"enforce_admins":true,"required_pull_request_reviews":{"required_approving_review_count":1},"restrictions":null}'\nfor BRANCH in main production; do\n  gh api -X PUT "repos/$REPO/branches/$BRANCH/protection" \\\n    -H "Accept: application/vnd.github+json" \\\n    --input - <<< "$PROTECTION_BODY"\ndone\n\n# 3. Create isolated initial milestones per app\n${milestoneLines}\n\necho "Done! Verify branch protection rules and required CI status checks in GitHub Settings."\n`,
       true
     );
   }
